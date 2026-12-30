@@ -30,8 +30,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
-from datetime import datetime, timezone
-
+from datetime import datetime, timezone, UTC
 
 MARK_START = "*** branch stack ***"
 MARK_END = "*** end branch stack ***"
@@ -76,6 +75,7 @@ def run_git(
         text=True,
         capture_output=True,
         env=env,
+        check=True,
     )
     if check and proc.returncode != 0:
         raise GitError(f"git {' '.join(args)} failed:\n{proc.stderr.strip()}")
@@ -291,7 +291,7 @@ def main() -> int:
             new_commit = create_commit(entry.tree, new_parent, new_message, entry)
             old_to_new[entry.commit] = new_commit
 
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
 
         # Back up and move local branches that point at rewritten commits.
         for entry in entries:

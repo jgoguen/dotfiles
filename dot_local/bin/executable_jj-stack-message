@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+# vim: set expandtab sw=4 ts=4 sts=4 foldmethod=indent filetype=python:
+
+"""
+jj stack-message
+
+Rewrite change descriptions for a linear stack of local bookmarks, with one
+commit per bookmark.
+
+Usage:
+    jj stack-message [start-ref]
+
+Examples:
+    jj stack-message
+    jj stack-message feature/01-base
+    jj stack-message @
+
+Assumptions:
+- Each commit in the stack is pointed to by at least one local bookmark.
+- The stack is linear.
+- The next bookmark in the stack is the unique local bookmark whose commit has
+  the current commit as its first parent.
+- Only local bookmarks are considered.
+- Descriptions are rewritten with `jj describe`, so change IDs and bookmarks are
+  preserved automatically.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+
+MARK_START = "*** branch stack ***"
+MARK_END = "*** end branch stack ***"
+
+COMMIT_TEMPLATE = (
+    "json({"
+    '"change_id" => change_id, '
+    '"commit_id" => commit_id, '
+    '"description" => description, '
+    '"bookmarks" => local_bookmarks.map(|b| b.name()), '
+    '"parents" => parents.map(|p| p.change_id())'
+    '}) ++ "\\n"'
+)
+
+# Global jj options assumed to be forwarded by a jj wrapper to invoke
+# custom commands (or passed after the subcommand) that take a separate
+# value.
+GLOBAL_VALUE_FLAGS = {
+    "-R",
+    "--repository",
+    "--at-operation",
+    "--at-op",
+    "--color",
+    "--config",
+    "--config-file",
+}
+
+
+class JJError(RuntimeError):
+    pass
+
+
+@dataclass
+class StackEntry:
+    change_id: str
+    commit_id: str
+    bookmarks: list[str]
+    subject: str
+    body: str
+    parent: str | None
+
+
+class JJ:
+    def __init__(self, global_args: list[str]) -> None:
+        self.global_args: list[str] = list(global_args)
+
+    def run(
+        self,
+        args: list[str],
+        *,
+        check: bool = True,
+        input_text: str | None = None,
+    ) -> str:
+        cmd = ["jj"]
+        if "--no-pager" not in self.global_args:
+            cmd.append("--no-pager")
+        cmd.extend(self.global_args)
+        cmd.extend(args)
+        proc = subprocess.run(
+            cmd,
+            input=input_text,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if check and proc.returncode != 0:
+            raise JJError(f"jj {' '.join(args)} failed:\n{proc.stderr.strip()}")
+        return proc.stdout
+
+
+def parse_args(argv: list[str]) -> tuple[list[str], str]:
+    global_args: list[str] = []
+    positional: list[str] = []
+
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            positional.extend(argv[i + 1 :])
+            break
+        if arg.startswith("-") and arg != "-":
+            if "=" in arg:
+                global_args.append(arg)
+                i += 1
+                continue
+            if arg in GLOBAL_VALUE_FLAGS:
+                if i + 1 >= len(argv):
+                    raise JJError(f"{arg} requires an argument")
+                global_args.extend([arg, argv[i + 1]])
+                i += 2
+                continue
+            global_args.append(arg)
+            i += 1
+            continue
+        positional.append(arg)
+        i += 1
+
+    if len(positional) > 1:
+        extra = " ".join(positional[1:])
+        raise JJError(f"unexpected extra argument(s): {extra}")
+
+    start_ref = positional[0] if positional else "@"
+    return global_args, start_ref
+
+
+def query_commits(jj: JJ, revset: str) -> list[dict[str, str]]:
+    out = jj.run(
+        [
+            "log",
+            "--no-graph",
+            f"--revision={revset}",
+            "--template",
+            COMMIT_TEMPLATE,
+        ]
+    )
+    try:
+        return [json.loads(line) for line in out.splitlines() if line.strip()]
+    except json.JSONDecodeError as e:
+        raise JJError(f"could not parse jj log output: {e}") from e
+
+
+def ensure_jj_repo(jj: JJ) -> None:
+    jj.run(["root"])
+
+
+def resolve_change(jj: JJ, rev: str) -> str:
+    commits = query_commits(jj, rev)
+    if not commits:
+        raise JJError(f"Revision {rev!r} does not resolve to a commit.")
+    if len(commits) > 1:
+        raise JJError(
+            f"Revision {rev!r} resolves to {len(commits)} commits; expected one."
+        )
+    return commits[0]["change_id"]
+
+
+def get_commit_subject(description: str) -> str:
+    subject_lines: list[str] = []
+    for line in description.splitlines():
+        if line.strip():
+            subject_lines.append(line.strip())
+        elif subject_lines:
+            break
+    return " ".join(subject_lines)
+
+
+def strip_managed_block(message: str) -> str:
+    pattern = re.compile(
+        rf"\n*{re.escape(MARK_START)}\n.*?\n{re.escape(MARK_END)}\n*$",
+        re.DOTALL,
+    )
+    cleaned = re.sub(pattern, "", message.rstrip("\n"))
+    return cleaned.rstrip() + "\n"
+
+
+def build_message(original_message: str, bullets: list[str]) -> str:
+    base = strip_managed_block(original_message).rstrip()
+    block = "\n".join([MARK_START, "", *bullets, "", MARK_END])
+    if base:
+        return f"{base}\n\n{block}\n"
+    return f"{block}\n"
+
+
+def build_stack(jj: JJ, start_change_id: str) -> list[StackEntry]:
+    commits = query_commits(jj, "bookmarks()")
+
+    commit_data: dict[str, dict[str, str]] = {}
+    commit_to_bookmarks: dict[str, list[str]] = {}
+    for data in commits:
+        change_id = data["change_id"]
+        commit_data[change_id] = data
+        names = set(commit_to_bookmarks.get(change_id, []))
+        names.update(data.get("bookmarks", []))
+        commit_to_bookmarks[change_id] = sorted(names)
+
+    if not commit_to_bookmarks.get(start_change_id):
+        raise JJError(
+            f"Start commit {start_change_id[:12]} is not the tip of any local bookmark."
+        )
+
+    # Map first parent change ID -> child bookmark changes.
+    parent_to_children: dict[str, list[str]] = {}
+    for data in commits:
+        change_id = data["change_id"]
+        parents = data.get("parents", [])
+        if parents:
+            children = parent_to_children.setdefault(parents[0], [])
+            if change_id not in children:
+                children.append(change_id)
+
+    chain: list[str] = [start_change_id]
+    seen = {start_change_id}
+    cur = start_change_id
+
+    while True:
+        children = sorted(c for c in parent_to_children.get(cur, []) if c not in seen)
+
+        if not children:
+            break
+
+        if len(children) != 1:
+            details = ", ".join(
+                f"{', '.join(commit_to_bookmarks[c])}({c[:12]})" for c in children
+            )
+            raise JJError(
+                f"Stack is not linear above {cur[:12]}; found multiple child bookmarks: {details}"
+            )
+
+        child = children[0]
+        chain.append(child)
+        seen.add(child)
+        cur = child
+
+    entries: list[StackEntry] = []
+    for change_id in chain:
+        data = commit_data[change_id]
+        parents = data.get("parents", [])
+        description = data.get("description", "")
+        entries.append(
+            StackEntry(
+                change_id=change_id,
+                commit_id=data["commit_id"],
+                bookmarks=commit_to_bookmarks[change_id],
+                subject=get_commit_subject(description),
+                body=description,
+                parent=parents[0] if parents else None,
+            )
+        )
+    return entries
+
+
+def describe_change(jj: JJ, change_id: str, message: str) -> None:
+    jj.run(
+        ["describe", "--stdin", change_id],
+        input_text=message,
+    )
+
+
+def current_operation_id(jj: JJ) -> str:
+    out = jj.run(
+        [
+            "op",
+            "log",
+            "--no-graph",
+            "--limit=1",
+            "--template",
+            'id.short() ++ "\\n"',
+        ]
+    )
+    return out.strip()
+
+
+def main() -> int:
+    try:
+        argv = sys.argv[1:]
+        if "-h" in argv or "--help" in argv:
+            if __doc__:
+                print(__doc__.strip())
+            return 0
+
+        global_args, start_ref = parse_args(argv)
+        jj = JJ(global_args)
+
+        ensure_jj_repo(jj)
+
+        start_change_id = resolve_change(jj, start_ref)
+        working_copy_change_id = resolve_change(jj, "@")
+
+        entries = build_stack(jj, start_change_id)
+        subjects = [e.subject for e in entries]
+
+        messages: list[str] = []
+        for idx, entry in enumerate(entries):
+            bullets: list[str] = []
+            for i, subj in enumerate(subjects):
+                marker = " 👈" if i == idx else ""
+                bullets.append(f"- {subj}{marker}")
+            messages.append(build_message(entry.body, bullets))
+
+        backup_op = current_operation_id(jj)
+
+        for entry, message in zip(entries, messages):
+            describe_change(jj, entry.change_id, message)
+
+        new_commit_ids = {
+            data["change_id"]: data["commit_id"]
+            for data in query_commits(jj, "bookmarks()")
+        }
+
+        print("Rewrote stack:")
+        for entry in entries:
+            new_commit = new_commit_ids.get(entry.change_id, entry.commit_id)
+            bookmark_list = ", ".join(entry.bookmarks)
+            current = ""
+            if entry.change_id == working_copy_change_id:
+                current = " [@]"
+            print(
+                f"  {bookmark_list}: {entry.commit_id[:12]} -> {new_commit[:12]}{current}"
+            )
+
+        print("\nBackup operation:")
+        print(f"  {backup_op}")
+        print(f"  Restore with: jj op restore {backup_op}")
+
+        bookmarks = [b for entry in entries for b in entry.bookmarks]
+        push_args = " ".join(f"--bookmark {b}" for b in bookmarks)
+
+        print("\nDone.")
+        print("You will likely need to push the rewritten bookmarks.")
+        print("Example:")
+        print(f"  jj git push {push_args}")
+        return 0
+
+    except JJError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
