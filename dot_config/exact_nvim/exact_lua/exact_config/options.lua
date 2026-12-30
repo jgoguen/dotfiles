@@ -155,6 +155,7 @@ local settings = {
 		loaded_node_provider = 0,
 		loaded_perl_provider = 0,
 
+		lazyvim_lua_lsp = 'emmylua_ls',
 		lazyvim_picker = 'snacks',
 		lazyvim_python_lsp = 'basedpyright',
 		lazyvim_python_ruff = 'ruff',
