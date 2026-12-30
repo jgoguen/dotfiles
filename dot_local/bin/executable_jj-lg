@@ -1,0 +1,32 @@
+#!/bin/sh
+
+set -eu
+
+exec jj log --no-graph -r '::@ ~ root()' -T '
+"commit " ++ change_id.shortest(7) ++
+surround(" (", ")",
+  separate(", ",
+    if(current_working_copy,
+      if(local_bookmarks,
+        "HEAD -> " ++ local_bookmarks.first().name(),
+        "HEAD",
+      ),
+    ),
+    local_tags.reverse().map(|t| "tag: " ++ t.name()).join(", "),
+    remote_bookmarks.reverse().map(|b| b.remote() ++ "/" ++ b.name()).join(", "),
+    if(current_working_copy,
+      local_bookmarks.skip(1),
+      local_bookmarks,
+    ).reverse().map(|b| b.name()).join(", "),
+  ),
+) ++ "\n" ++
+if(parents.len() > 1,
+  "Merge: " ++ parents.map(|p| p.change_id().shortest(7)).join(" ") ++ "\n",
+) ++
+"Author: " ++ author.name() ++ " <" ++ author.email() ++ ">\n" ++
+"Date:   " ++ author.timestamp().local().format("%Y-%m-%d %H:%M:%S %z") ++ "\n\n" ++
+if(description,
+  "    " ++ description.trim_end().replace("\n", "\n    ") ++ "\n\n",
+  "",
+)
+' "$@"
